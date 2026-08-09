@@ -62,7 +62,12 @@ const AuthAgent = {
   session: null,
 
   init() {
-    this.client = window.supabase.createClient(CONFIG.supabaseUrl, CONFIG.supabaseAnonKey);
+    // PKCE (not the default implicit flow): Google's redirect in Electron is
+    // caught by a plain local http server, which can only ever see query
+    // params, never the URL fragment implicit-flow tokens arrive in.
+    this.client = window.supabase.createClient(CONFIG.supabaseUrl, CONFIG.supabaseAnonKey, {
+      auth: { flowType: 'pkce' }
+    });
     this.client.auth.onAuthStateChange((event, session) => {
       this.session = session;
       if (event === 'PASSWORD_RECOVERY') {
@@ -75,6 +80,27 @@ const AuthAgent = {
     const { data } = await this.client.auth.getSession();
     this.session = data.session;
     return this.session;
+  },
+
+  // Phase 7 Spec 3 — fetches fresh each call (rather than trusting the
+  // cached this.session) so a call right after token refresh never sends
+  // a stale/expired token. getSession() itself handles the refresh-if-
+  // needed check internally, per Supabase's own client contract.
+  async getAccessToken() {
+    if (!this.client) return null;
+    const { data } = await this.client.auth.getSession();
+    return data.session?.access_token ?? null;
+  },
+
+  // Drop-in replacement for fetch() that adds Authorization: Bearer <token>
+  // when a session exists — used for every call that touches the real
+  // memories/conversations/mood_sessions tables, so the backend can scope
+  // reads/writes to the authenticated user (Phase 7 Spec 3).
+  async authFetch(url, options = {}) {
+    const token = await this.getAccessToken();
+    const headers = { ...(options.headers || {}) };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    return fetch(url, { ...options, headers });
   },
 
   async signUp(email, password) {
@@ -95,6 +121,28 @@ const AuthAgent = {
 
   async updatePassword(newPassword) {
     return await this.client.auth.updateUser({ password: newPassword });
+  },
+
+  // PWA/browser: standard full-page redirect, no custom handling needed —
+  // detectSessionInUrl picks the session up automatically on return.
+  async signInWithGoogleWeb() {
+    return await this.client.auth.signInWithOAuth({
+      provider: 'google',
+      options: { redirectTo: CONFIG.appUrl }
+    });
+  },
+
+  // Electron: skipBrowserRedirect so the SDK just hands back the URL
+  // instead of navigating this window — main.js opens it externally.
+  async getGoogleOAuthUrl() {
+    return await this.client.auth.signInWithOAuth({
+      provider: 'google',
+      options: { skipBrowserRedirect: true, redirectTo: 'http://localhost:8766' }
+    });
+  },
+
+  async exchangeCodeForSession(code) {
+    return await this.client.auth.exchangeCodeForSession(code);
   }
 };
 
@@ -137,6 +185,45 @@ const AuthUI = {
 
     document.getElementById('setup').style.display = 'none';
     await bootApp();
+  },
+
+  async handleGoogleSignIn() {
+    this.clearMessage();
+    const isElectron = !!window.electronAPI?.startGoogleAuth;
+    console.log('[AuthUI] handleGoogleSignIn — Electron path:', isElectron);
+
+    if (isElectron) {
+      // Electron: get the auth URL without navigating this window, open it
+      // in the system browser, wait for main.js's local server to catch the
+      // redirect and hand back the code, then finish the PKCE exchange here.
+      const { data, error } = await AuthAgent.getGoogleOAuthUrl();
+      console.log('[AuthUI] getGoogleOAuthUrl ->', { url: data?.url, error });
+      if (error) return this.showMessage(error.message);
+
+      let code;
+      try {
+        console.log('[AuthUI] Calling electronAPI.startGoogleAuth, waiting on main process...');
+        code = await window.electronAPI.startGoogleAuth(data.url);
+        console.log('[AuthUI] startGoogleAuth resolved with code (first 10 chars):', code ? code.slice(0, 10) + '...' : code);
+      } catch (e) {
+        console.error('[AuthUI] startGoogleAuth rejected:', e);
+        return this.showMessage(e.message || 'Google sign-in failed.');
+      }
+
+      const { data: exchangeData, error: exchangeError } = await AuthAgent.exchangeCodeForSession(code);
+      console.log('[AuthUI] exchangeCodeForSession ->', { session: !!exchangeData?.session, error: exchangeError });
+      if (exchangeError) return this.showMessage(exchangeError.message);
+
+      console.log('[AuthUI] Google sign-in complete, booting app');
+      document.getElementById('setup').style.display = 'none';
+      await bootApp();
+    } else {
+      // PWA/browser: full-page redirect to Google, then back — nothing
+      // further to do here, window.onload picks up the session on return.
+      const { error } = await AuthAgent.signInWithGoogleWeb();
+      console.log('[AuthUI] signInWithGoogleWeb ->', { error });
+      if (error) return this.showMessage(error.message);
+    }
   },
 
   async handleSignUp() {
@@ -196,6 +283,88 @@ const AuthUI = {
   }
 };
 
+// ============================================================
+// ACCOUNT UI — Phase 7 Spec 6 — settings panel + account deletion.
+// Deliberately gated behind the settings gear (not one click from the
+// main chat flow), and deletion itself requires opening the danger
+// zone AND typing "DELETE" AND clicking confirm — three deliberate
+// steps, never an accidental single click.
+// ============================================================
+const AccountUI = {
+  openSettings() {
+    document.getElementById('settingsPanel').style.display = 'flex';
+    document.getElementById('settingsEmail').textContent = AuthAgent.session?.user?.email || '';
+    document.getElementById('deleteStep1').style.display = 'block';
+    document.getElementById('deleteStep2').style.display = 'none';
+    document.getElementById('deleteConfirmInput').value = '';
+    this.clearMessage();
+  },
+
+  closeSettings() {
+    document.getElementById('settingsPanel').style.display = 'none';
+  },
+
+  // Same behavior the old resetSetup() button had — kept, just moved
+  // behind the settings panel instead of being one accidental gear-icon
+  // click away from wiping local state.
+  resetLocalData() {
+    localStorage.clear();
+    location.reload();
+  },
+
+  showDeleteConfirm() {
+    document.getElementById('deleteStep1').style.display = 'none';
+    document.getElementById('deleteStep2').style.display = 'block';
+    this.clearMessage();
+  },
+
+  cancelDelete() {
+    document.getElementById('deleteStep1').style.display = 'block';
+    document.getElementById('deleteStep2').style.display = 'none';
+    document.getElementById('deleteConfirmInput').value = '';
+    this.clearMessage();
+  },
+
+  showMessage(text, type = 'error') {
+    const el = document.getElementById('deleteMessage');
+    el.textContent = text;
+    el.className = `auth-message ${type}`;
+    el.style.display = 'block';
+  },
+
+  clearMessage() {
+    const el = document.getElementById('deleteMessage');
+    el.style.display = 'none';
+    el.textContent = '';
+  },
+
+  async confirmDelete() {
+    const typed = document.getElementById('deleteConfirmInput').value.trim();
+    if (typed !== 'DELETE') {
+      return this.showMessage('Type DELETE exactly (all caps) to confirm.');
+    }
+
+    this.showMessage('Deleting your account…', 'success');
+
+    try {
+      const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/account`, { method: 'DELETE' });
+      if (!res.ok) {
+        let detail = '';
+        try { const d = await res.json(); detail = (typeof d?.detail === 'string') ? d.detail : ''; } catch (e) { /* not JSON */ }
+        return this.showMessage(detail || 'Account deletion failed. Please try again or contact Saurabh.');
+      }
+    } catch (e) {
+      return this.showMessage('Deletion failed — could not reach the server. Please try again.');
+    }
+
+    // Success — clear everything and drop back to the login screen.
+    // No broken app state pointing at data that no longer exists.
+    localStorage.clear();
+    await AuthAgent.signOut();
+    location.reload();
+  }
+};
+
 // ─── UTILS ──────────────────────────────────────────────────
 function getCurrentDateTime() {
   const now = new Date();
@@ -207,7 +376,7 @@ function getCurrentDateTime() {
 
 async function detectMood(text) {
   try {
-    const res = await fetch(`${CONFIG.vercelUrl}/api/chat`, {
+    const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -265,7 +434,7 @@ const MemoryAgent = {
 
   async load() {
     try {
-      const res = await fetch(`${CONFIG.vercelUrl}/api/conversation/${this.sessionId}`);
+      const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/conversation/${this.sessionId}`);
       const data = await res.json();
       if (Array.isArray(data) && data.length > 0) {
         this.conversation = data.map(m => ({ role: m.role, content: m.content }));
@@ -278,7 +447,7 @@ const MemoryAgent = {
 
   async loadSmartMemory() {
     try {
-      const res = await fetch(`${CONFIG.vercelUrl}/api/memory/smart_memory`);
+      const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/memory/smart_memory`);
       const data = await res.json();
       if (Array.isArray(data) && data.length > 0) {
         this.smartMemoryCache = data[data.length - 1].content;
@@ -293,7 +462,7 @@ const MemoryAgent = {
     this.conversation.push({ role, content });
     if (this.conversation.length > 40) this.conversation = this.conversation.slice(-40);
     localStorage.setItem('sevo_memory', JSON.stringify(this.conversation));
-    fetch(`${CONFIG.vercelUrl}/api/conversation`, {
+    AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/conversation`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session_id: this.sessionId, role, content })
@@ -315,7 +484,7 @@ const MemoryAgent = {
   async updateSmartMemory(userMessage, aiReply) {
     try {
       const existing = this.getSmartMemory();
-      const res = await fetch(`${CONFIG.vercelUrl}/api/chat`, {
+      const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -344,7 +513,7 @@ Return the COMPLETE updated memory.`,
       if (!newMemory) return;
       this.smartMemoryCache = newMemory;
       localStorage.setItem('sevo_smart_memory', newMemory);
-      fetch(`${CONFIG.vercelUrl}/api/memory`, {
+      AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/memory`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ category: 'smart_memory', content: newMemory })
@@ -356,7 +525,7 @@ Return the COMPLETE updated memory.`,
     this.conversation = [];
     this.smartMemoryCache = '';
     localStorage.removeItem('sevo_memory');
-    fetch(`${CONFIG.vercelUrl}/api/conversation/${this.sessionId}`, { method: 'DELETE' }).catch(() => {});
+    AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/conversation/${this.sessionId}`, { method: 'DELETE' }).catch(() => {});
   }
 };
 
@@ -384,7 +553,7 @@ const MoodAgent = {
     if (MemoryAgent.conversation.length < 4) return null;
     try {
       const transcript = MemoryAgent.conversation.map(m => `${m.role}: ${m.content}`).join('\n');
-      const res = await fetch(`${CONFIG.vercelUrl}/api/chat`, {
+      const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -431,7 +600,7 @@ TOPICS: [Comma-separated list of specific topics, tasks, or open questions]`,
     }
     
     try {
-      await fetch(`${CONFIG.vercelUrl}/api/mood`, {
+      await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/mood`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -442,7 +611,7 @@ TOPICS: [Comma-separated list of specific topics, tasks, or open questions]`,
   async logSessionOpen() {
     const today = new Date().toISOString().split('T')[0];
     try {
-      const res = await fetch(`${CONFIG.vercelUrl}/api/session/open`, {
+      const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/session/open`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ session_id: MemoryAgent.sessionId, date: today })
@@ -468,7 +637,7 @@ TOPICS: [Comma-separated list of specific topics, tasks, or open questions]`,
     const dismissedDate = localStorage.getItem('sevo_checkin_dismissed_date');
     if (dismissedDate) {
       try {
-        const res = await fetch(`${CONFIG.vercelUrl}/api/mood/recent`);
+        const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/mood/recent`);
         const data = await res.json();
         if (Array.isArray(data)) {
           const sessionsSinceDismissal = data.filter(d => d.date > dismissedDate).length;
@@ -478,7 +647,7 @@ TOPICS: [Comma-separated list of specific topics, tasks, or open questions]`,
     }
     
     try {
-      const res = await fetch(`${CONFIG.vercelUrl}/api/mood/recent`);
+      const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/mood/recent`);
       const data = await res.json();
       if (!Array.isArray(data) || data.length < 3) return false;
       const last3 = data.slice(-3);
@@ -501,7 +670,7 @@ TOPICS: [Comma-separated list of specific topics, tasks, or open questions]`,
   async classifyTopicUrgency() {
     if (!STATE.previousKeyTopics) return 'NONE';
     try {
-      const res = await fetch(`${CONFIG.vercelUrl}/api/chat`, {
+      const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -528,7 +697,7 @@ TOPICS: [Comma-separated list of specific topics, tasks, or open questions]`,
     const dismissedDate = localStorage.getItem('sevo_checkin_dismissed_date');
     if (dismissedDate) {
       try {
-        const res = await fetch(`${CONFIG.vercelUrl}/api/mood/recent`);
+        const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/mood/recent`);
         const data = await res.json();
         if (Array.isArray(data)) {
           const sessionsSinceDismissal = data.filter(d => d.date > dismissedDate).length;
@@ -565,7 +734,7 @@ TOPICS: [Comma-separated list of specific topics, tasks, or open questions]`,
       localStorage.setItem('sevo_last_checkin', new Date().toISOString().split('T')[0]);
       
       try {
-        const res = await fetch(`${CONFIG.vercelUrl}/api/chat`, {
+        const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/chat`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -764,7 +933,7 @@ const WorldAgent = {
     ];
 
     try {
-      const res = await fetch(`${CONFIG.vercelUrl}/api/chat`, {
+      const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1105,7 +1274,14 @@ const MusicAgent = {
     if (lower.includes('skip') || lower.includes('next song') || lower.includes('next track')) {
       return await this.skip();
     }
-    if (lower === 'stop' || lower === 'stop music' || lower === 'stop the music') {
+    // Broadened from exact-string matching (only caught "stop" / "stop
+    // music" / "stop the music" verbatim) to word-boundary keyword
+    // detection, so phrasings like "stop playing anything on YouTube
+    // until I ask" actually register as a stop command instead of
+    // silently falling through to a no-op. Guarded against messages
+    // that start with "play" (e.g. a song titled "Don't Stop
+    // Believin'") so those still play instead of stopping.
+    if (!/^play\b/i.test(text.trim()) && /\bstop\b/.test(lower)) {
       return await this.stop();
     }
     if (lower.includes('what are you playing') || lower.includes('what was that song') || lower.includes('last played') || lower.includes('what song')) {
@@ -1347,8 +1523,15 @@ const YouTubeAgent = {
   },
 
   async play(text) {
+    // Never fall back to searching the raw sentence when there's no
+    // clear "play X" pattern — that previously meant any message routed
+    // to the 'youtube' category without matching this regex (e.g. a
+    // stop command that happens to mention "YouTube") would get its
+    // entire text used as a search query and silently open whatever
+    // video YouTube returned. Do nothing instead of guessing.
     const match = text.match(/play (.+)/i);
-    const query = match ? match[1] : text;
+    if (!match) return null;
+    const query = match[1];
     const result = await this.search(query);
     if (result) {
       window.open(result.url, '_blank');
@@ -1508,7 +1691,7 @@ const PCAgent = {
 
   async execute(text) {
     try {
-      const res = await fetch(`${CONFIG.vercelUrl}/api/chat`, {
+      const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1860,7 +2043,7 @@ CAPABILITIES: You can control ${USER_PROFILE.nickname}'s PC — open apps, websi
 
     let res;
     try {
-      res = await fetch(`${CONFIG.vercelUrl}/api/chat`, {
+      res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1873,7 +2056,27 @@ CAPABILITIES: You can control ${USER_PROFILE.nickname}'s PC — open apps, websi
     } catch (e) {
       throw new Error('SEVO_OFFLINE');
     }
-    if (!res.ok) throw new Error('SEVO_OFFLINE');
+    if (!res.ok) {
+      // Phase 7 Spec 5 — structured rate-limit/abuse responses carry a
+      // typed `detail` object; anything else falls through to the
+      // existing generic offline handling unchanged.
+      let detail = null;
+      try { detail = (await res.json())?.detail; } catch (e) { /* not JSON, ignore */ }
+      if (detail && typeof detail === 'object') {
+        if (detail.type === 'rate_limit_cap') {
+          const err = new Error('SEVO_RATE_LIMITED');
+          err.capResetAt = detail.cap_reset_at;
+          throw err;
+        }
+        if (detail.type === 'blocked') {
+          throw new Error('SEVO_BLOCKED');
+        }
+        if (detail.type === 'system_overload') {
+          throw new Error('SEVO_OVERLOADED');
+        }
+      }
+      throw new Error('SEVO_OFFLINE');
+    }
     const data = await res.json();
     if (data.error) throw new Error(data.error.message || 'Backend error');
     const reply = parseBackendResponse(data);
@@ -1969,7 +2172,7 @@ const Coordinator = {
 
   async classify(text) {
     try {
-      const res = await fetch(`${CONFIG.vercelUrl}/api/chat`, {
+      const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2218,6 +2421,20 @@ Examples:
         UI.addMessage('ai', fallback);
         if (STATE.voiceOutput) VoiceAgent.speak(fallback);
         UI.setStatus('SYSTEM ONLINE');
+      } else if (err?.message === 'SEVO_RATE_LIMITED') {
+        // Phase 7 Spec 5 — no silent rejection: a real bubble with a
+        // live-ticking countdown to the user's personal cap_reset_at.
+        UI.addCountdownMessage('ai', err.capResetAt);
+        UI.setStatus('SYSTEM ONLINE');
+      } else if (err?.message === 'SEVO_BLOCKED') {
+        const fallback = "Your account's been flagged for unusual activity — message Saurabh directly to get this reviewed.";
+        UI.addMessage('ai', fallback);
+        UI.setStatus('SYSTEM ONLINE');
+      } else if (err?.message === 'SEVO_OVERLOADED') {
+        const fallback = "SEVO's handling a lot of requests right now. Give it a moment and try again.";
+        UI.addMessage('ai', fallback);
+        if (STATE.voiceOutput) VoiceAgent.speak(fallback);
+        UI.setStatus('SYSTEM ONLINE');
       } else {
         const friendly = ErrorAgent.diagnose(err, 'Chat');
         UI.addMessage('ai', `❌ ${friendly}`);
@@ -2247,6 +2464,42 @@ const UI = {
     div.innerHTML = `<div class="msg-avatar">${avatar}</div><div class="bubble">${text.replace(/\n/g, '<br>')}</div>`;
     chat.appendChild(div);
     chat.scrollTop = chat.scrollHeight;
+    return div;
+  },
+
+  // Phase 7 Spec 5 — live countdown to a user's personal cap_reset_at,
+  // recalculated client-side on each tick against the server-provided
+  // timestamp (not repeated polling), per the PRD's explicit requirement.
+  addCountdownMessage(role, resetAtIso) {
+    const welcome = document.getElementById('welcome');
+    if (welcome) welcome.remove();
+    const chat = document.getElementById('chat');
+    const div = document.createElement('div');
+    div.className = `message ${role}`;
+    const avatar = role === 'ai' ? '⚡' : '👤';
+    const countdownId = `countdown-${Date.now()}`;
+    div.innerHTML = `<div class="msg-avatar">${avatar}</div><div class="bubble">You've hit your daily limit. Resets in <span id="${countdownId}">calculating...</span>.</div>`;
+    chat.appendChild(div);
+    chat.scrollTop = chat.scrollHeight;
+
+    const resetAt = new Date(resetAtIso).getTime();
+    let intervalId = null;
+    const tick = () => {
+      const span = document.getElementById(countdownId);
+      if (!span) { if (intervalId) clearInterval(intervalId); return; }
+      const remaining = resetAt - Date.now();
+      if (remaining <= 0) {
+        span.textContent = 'now — try again!';
+        if (intervalId) clearInterval(intervalId);
+        return;
+      }
+      const totalMinutes = Math.floor(remaining / 60000);
+      const hours = Math.floor(totalMinutes / 60);
+      const minutes = totalMinutes % 60;
+      span.textContent = hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
+    };
+    tick();
+    intervalId = setInterval(tick, 60000);
     return div;
   },
 
@@ -2495,7 +2748,7 @@ async function proactiveGreeting() {
   }
 
   try {
-    const res = await fetch(`${CONFIG.vercelUrl}/api/chat`, {
+    const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -2797,7 +3050,7 @@ agent: "file", "clipboard", "reminder"
 
   async plan(text) {
     try {
-      const res = await fetch(`${CONFIG.vercelUrl}/api/chat`, {
+      const res = await AuthAgent.authFetch(`${CONFIG.vercelUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
